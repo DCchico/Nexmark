@@ -53,8 +53,16 @@ def post(path: str, body: dict, headers: dict | None = None) -> dict:
         return json.loads(response.read())
 
 
+def stream_count() -> int:
+    return int(os.environ.get("NEXMARK_NAMESPACES", "6"))
+
+
+def replica_scale() -> str:
+    return os.environ.get("NEXMARK_SCALE", "1")
+
+
 def register(run_id: str, redis_addr: str, backend: str) -> None:
-    vdags = [f"nx{run_id}s{index}" for index in range(6)]
+    vdags = [f"nx{run_id}s{index}" for index in range(stream_count())]
     body = {
         "id": f"nexmark-{run_id}",
         "vDAGs": vdags,
@@ -73,7 +81,7 @@ def register(run_id: str, redis_addr: str, backend: str) -> None:
                 "service": FUNCTION,
                 "image": IMAGE,
                 "labels": {},
-                "annotations": {"com.openfaas.scale.min": "1", "com.openfaas.cpu.dedicated": "true"},
+                "annotations": {"com.openfaas.scale.min": replica_scale(), "com.openfaas.cpu.dedicated": "true"},
                 "envVars": {
                     "REDIS_ADDR": redis_addr,
                     "NEXMARK_BACKEND": backend,
@@ -117,6 +125,7 @@ def run_stream(run_id: str, rows: list[dict], t0: float, sink: list, lock: threa
         record = dict(response) if isinstance(response, dict) else {"ok": False, "error": str(response)}
         record.update(close_operation(release=release, dispatch=dispatch, completion=completion, handler=inner))
         record["scheduled_s"] = row["scheduled_s"]
+        record["release_offset_s"] = release - t0
         record["warmup"] = row["warmup"]
         record["namespace_index"] = row["namespace"]
         record["seq"] = row["seq"]
@@ -140,7 +149,7 @@ def worker_hosts() -> list[str]:
 
 
 def wait_ready() -> None:
-    deadline = time.time() + 90
+    deadline = time.time() + (300 if int(replica_scale()) > 1 else 90)
     while time.time() < deadline:
         count = 0
         for host in worker_hosts():
@@ -152,7 +161,7 @@ def wait_ready() -> None:
             command.extend([f"root@{host}", "ctr -n faasedge-fn tasks ls"])
             out = subprocess.check_output(command, text=True)
             count += sum(1 for line in out.splitlines() if line.startswith("nexmark_join-"))
-        if count >= 6:
+        if count >= int(replica_scale()) * len(worker_hosts()):
             print("REPLICAS", count, flush=True)
             return
         time.sleep(1)
@@ -262,6 +271,25 @@ def cell(run_id: str, policy: str, dest: Path, trace: dict) -> dict:
         if row.get("timing_complete") is not True
         or abs(row["e2e_s"] - (row["orchestration_s"] + row["compute_s"] + row["state_s"] + row["stall_s"])) > 1e-4
     ]
+    horizon = trace["warmup_s"] + trace["measure_s"]
+    in_offer = []
+    drain = []
+    errors = []
+    for row in measured:
+        done = row.get("release_offset_s", row["scheduled_s"]) + row["e2e_s"]
+        want = expected[(row["namespace_index"], row["seq"])]
+        correct = row.get("ok") is True and row.get("matches") == want
+        if not correct:
+            errors.append(row)
+        elif done < horizon:
+            in_offer.append(row)
+        else:
+            drain.append(row)
+
+    def mean_of(rows, key):
+        values = [item[key] for item in rows if isinstance(item.get(key), (int, float))]
+        return None if not values else sum(values) / len(values)
+
     evidence = {
         "run_id": run_id,
         "policy": policy,
@@ -272,6 +300,20 @@ def cell(run_id: str, policy: str, dest: Path, trace: dict) -> dict:
         "mismatch_count": len(mismatches),
         "timing_bad": len(timing_bad),
         "measured": len(measured),
+        "expected_measured": len([row for row in trace["rows"] if not row["warmup"]]),
+        "namespaces": trace["namespaces"],
+        "scale_min": replica_scale(),
+        "correct_in_offer": len(in_offer),
+        "correct_drain": len(drain),
+        "errors": len(errors),
+        "offer_s": trace["measure_s"],
+        "join_update_e2e_mean_s": mean_of(measured, "e2e_s") if not mismatches and not timing_bad else None,
+        "component_means_s": {
+            "orchestration_s": mean_of(measured, "orchestration_s"),
+            "compute_s": mean_of(measured, "compute_s"),
+            "state_s": mean_of(measured, "state_s"),
+            "stall_s": mean_of(measured, "stall_s"),
+        },
         "wall_s": wall,
         "records": measured,
     }
@@ -311,7 +353,7 @@ def main(argv: list[str] | None = None) -> int:
     out = Path(args[1])
     from nexmark_join.trace import generate
     out.mkdir(parents=True, exist_ok=True)
-    trace = generate()
+    trace = generate(namespaces=stream_count())
     (out / "trace.json").write_text(json.dumps({"seed": trace["seed"], "rows": len(trace["rows"]), "measured": sum(1 for row in trace["rows"] if not row["warmup"])}) + "\n")
     known = ["RR", "Faast", "Cloudburst", "Data-centric", "Stateflow"]
     policies = args[2:] or known
@@ -330,8 +372,33 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup()
         print("PROBE_DONE")
         return 0
+    if mode == "reference":
+        full = generate(namespaces=stream_count())
+        (out / "trace-full.json").write_text(json.dumps(full) + "\n")
+        expected = oracle(full)
+        (out / "oracle.json").write_text(json.dumps({
+            "seed": full["seed"],
+            "namespaces": full["namespaces"],
+            "measured": sum(1 for row in full["rows"] if not row["warmup"]),
+            "joins": sum(len(item) for item in expected.values()),
+        }) + "\n")
+        slug = {"RR": "rr", "Faast": "faast", "Cloudburst": "cloudburst", "Data-centric": "datacentric", "Stateflow": "stateflow"}
+        for policy in policies:
+            run_id = f"nx12{slug[policy]}"
+            dest = out / slug[policy]
+            if (dest / "result.json").exists() and json.loads((dest / "result.json").read_text()).get("complete"):
+                print("SKIP", run_id)
+                continue
+            cleanup()
+            subprocess.check_call([os.environ.get("GRAPHALYTICS_PREPARE", str(Path.home() / "Graphalytics-STateFlow/scripts/prepare_cell.sh")), policy, str(dest / "prepare")])
+            try:
+                cell(run_id, policy, dest, full)
+            finally:
+                cleanup()
+        print("NEXMARK_REFERENCE_DONE")
+        return 0
     if mode != "campaign":
-        raise SystemExit("mode must be probe or campaign")
+        raise SystemExit("mode must be probe, reference, or campaign")
     order = []
     for rep in range(3):
         rotated = policies[rep:] + policies[:rep]
